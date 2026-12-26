@@ -1,16 +1,85 @@
 #!/usr/bin/env bash
-
 set -euo pipefail
 
-# Jump to the directory that owns this script
-cd "${0%/*}" || exit 1
+# Run from the directory containing this script
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
 
-# ---
+# --- Defaults & CLI Flags ---
+CONTAINER_IMAGE="${CONTAINER_IMAGE:-docker.io/gentoo/stage3:latest}"
+PROFILE_REL="${PROFILE_REL:-default/linux/amd64/23.0/desktop}"
+REPO_ROOT="${REPO_ROOT:-${SCRIPT_DIR}/repository}"
+HOST_WORK_DIR="${HOST_WORK_DIR:-${SCRIPT_DIR}}"
+TARGETS_FILE="${TARGETS_FILE:-${SCRIPT_DIR}/targets.list}"
+PACKAGES_FILE="${PACKAGES_FILE:-${SCRIPT_DIR}/packages.list}"
+DO_SYNC=0
+DO_PRETEND=0
+SELECTED_TARGET=""
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [options]
+
+Options:
+  --sync              Run 'emerge --sync' before building packages
+  --pretend           Run 'emerge --pretend' instead of building/merging
+  --target <march>    Build only a single target from targets.list
+  -h, --help          Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --sync)
+            DO_SYNC=1
+            shift
+            ;;
+        --pretend)
+            DO_PRETEND=1
+            shift
+            ;;
+        --target)
+            SELECTED_TARGET="${2:-}"
+            [[ -n "$SELECTED_TARGET" ]] || { echo "Error: --target requires a value" >&2; exit 1; }
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+for req in "$TARGETS_FILE" "$PACKAGES_FILE"; do
+    if [[ ! -f "$req" ]]; then
+        echo "Error: Required file not found: $req" >&2
+        exit 1
+    fi
+done
+
+if ! command -v podman >/dev/null 2>&1; then
+    echo "Error: podman is not installed or not in PATH" >&2
+    exit 1
+fi
+
+USER_UID="$(id -u)"
+USER_GID="$(getent group podman | cut -d: -f3 || true)"
+USER_GID="${USER_GID:-$(id -g)}"
+
+TTY_OPTS=()
+if [[ -t 0 && -t 1 ]]; then
+    TTY_OPTS=(-t)
+fi
 
 gen_make_conf() {
-    local target="$1"
-    cat << EOF
-COMMON_FLAGS="-O2 -pipe -march=${target} -mtune=${target}"
+    local march="$1"
+    cat <<EOF
+COMMON_FLAGS="-O2 -pipe -march=${march} -mtune=${march}"
 CFLAGS="\${COMMON_FLAGS}"
 CXXFLAGS="\${COMMON_FLAGS}"
 FCFLAGS="\${COMMON_FLAGS}"
@@ -23,70 +92,116 @@ FEATURES="\${FEATURES} buildpkg binpkg-multi-instance -ipc-sandbox -network-sand
 EOF
 }
 
-# Initialise required dirs
-mkdir -p repository
-mkdir -p var/cache/distfiles var/db/repos/gentoo
+# --- Bootstrap Shared Host Directories ---
+mkdir -p \
+    "$REPO_ROOT" \
+    "${SCRIPT_DIR}/var/cache/distfiles" \
+    "${SCRIPT_DIR}/var/db/repos/gentoo"
 
-while IFS=$'\n' read -r target || [ -n "$target" ]; do
-    [ -z "$target" ] || [[ "$target" == \#* ]] && continue
+# Read non-empty, non-comment lines from targets.list
+TARGETS=()
+while IFS= read -r line || [[ -n "$line" ]]; do
+    # Strip inline/leading whitespace and comments
+    line="${line%%#*}"
+    line="$(echo "$line" | xargs)"
+    [[ -z "$line" ]] && continue
+    if [[ -z "$SELECTED_TARGET" || "$line" == "$SELECTED_TARGET" ]]; then
+        TARGETS+=("$line")
+    fi
+done < "$TARGETS_FILE"
 
-    mkdir -p -- "repository/${target}/"{binpkgs,etc-portage,var-lib-portage}
-    mkdir -p -- "repository/${target}/etc-portage/"{package.use,package.accept_keywords,sets}
+if [[ ${#TARGETS[@]} -eq 0 ]]; then
+    echo "Error: No matching targets found in $TARGETS_FILE" >&2
+    exit 1
+fi
 
-    if [ ! -f "repository/${target}/etc-portage/make.conf" ]; then
-        gen_make_conf "$target" > "repository/${target}/etc-portage/make.conf"
+# --- Bootstrap Per-Target Directories & Configs ---
+for target in "${TARGETS[@]}"; do
+    target_dir="${REPO_ROOT}/${target}"
+    etc_dir="${target_dir}/etc-portage"
+    var_lib_dir="${target_dir}/var-lib-portage"
+    binpkgs_dir="${target_dir}/binpkgs"
+
+    mkdir -p \
+        "$binpkgs_dir" \
+        "$var_lib_dir" \
+        "${etc_dir}/package.use" \
+        "${etc_dir}/package.accept_keywords" \
+        "${etc_dir}/package.mask" \
+        "${etc_dir}/sets"
+
+    if [[ ! -f "${etc_dir}/make.conf" ]]; then
+        gen_make_conf "$target" > "${etc_dir}/make.conf"
     fi
 
-    if [ ! -f "repository/${target}/etc-portage/package.mask" ]; then
-        touch -- "repository/${target}/etc-portage/package.mask"
+    # Point make.profile to the repository profile path inside the container
+    ln -sfn "/var/db/repos/gentoo/profiles/${PROFILE_REL}" "${etc_dir}/make.profile"
+done
+
+# --- Optional On-Demand Sync (Once Across Shared Repo) ---
+if [[ "$DO_SYNC" -eq 1 ]]; then
+    sync_container="gentoobuildenv-sync"
+    echo "==> Syncing Gentoo repository into shared /var/db/repos/gentoo..."
+    podman run --rm \
+        --userns="keep-id:uid=${USER_UID},gid=${USER_GID}" \
+        --name="$sync_container" \
+        -v "${REPO_ROOT}/${TARGETS[0]}/etc-portage:/etc/portage:Z" \
+        -v "${REPO_ROOT}/${TARGETS[0]}/var-lib-portage:/var/lib/portage:Z" \
+        -v "${SCRIPT_DIR}/var/cache/distfiles:/var/cache/distfiles:Z" \
+        -v "${SCRIPT_DIR}/var/db/repos/gentoo:/var/db/repos/gentoo:Z" \
+        "$CONTAINER_IMAGE" \
+        emerge --sync --quiet
+fi
+
+# --- Build Per Target ---
+EMERGE_ARGS=(--update --deep --newuse @custom)
+if [[ "$DO_PRETEND" -eq 1 ]]; then
+    EMERGE_ARGS=(--pretend "${EMERGE_ARGS[@]}")
+fi
+
+for target in "${TARGETS[@]}"; do
+    target_dir="${REPO_ROOT}/${target}"
+    etc_dir="${target_dir}/etc-portage"
+    var_lib_dir="${target_dir}/var-lib-portage"
+    binpkgs_dir="${target_dir}/binpkgs"
+    container_name="gentoobuildenv-${target}"
+
+    echo "==> Preparing container for target: ${target}"
+
+    if ! podman container exists "$container_name" >/dev/null 2>&1; then
+        podman create -i "${TTY_OPTS[@]}" \
+            --userns="keep-id:uid=${USER_UID},gid=${USER_GID}" \
+            --name="$container_name" \
+            -v "${etc_dir}:/etc/portage:Z" \
+            -v "${var_lib_dir}:/var/lib/portage:Z" \
+            -v "${binpkgs_dir}:/var/cache/binpkgs:Z" \
+            -v "${SCRIPT_DIR}/var/cache/distfiles:/var/cache/distfiles:Z" \
+            -v "${SCRIPT_DIR}/var/db/repos/gentoo:/var/db/repos/gentoo:Z" \
+            -v "${PACKAGES_FILE}:/etc/portage/sets/custom:Z,ro" \
+            -v "${HOST_WORK_DIR}:/mygentoorepo:Z,ro" \
+            "$CONTAINER_IMAGE"
     fi
 
-    ln -sfn "/var/db/repos/gentoo/profiles/default/linux/amd64/23.0/desktop" "repository/${target}/etc-portage/make.profile"
-done < <(cat -- "targets.list")
+    podman start -- "$container_name" >/dev/null
 
-# ---
+    # Run optional pre-build hooks inside container if present
+    podman exec -u "0:${USER_GID}" "$container_name" /bin/sh -c '
+        set -e
+        if [ -f /mygentoorepo/pre-build.common ]; then
+            /mygentoorepo/pre-build.common
+        fi
+    '
 
-# Setup build containers
-container_image="docker.io/gentoo/stage3:latest"
-while IFS=$'\n' read -r target || [ -n "$target" ]; do
-    [ -z "$target" ] || [[ "$target" == \#* ]] && continue
+    podman exec -u "0:${USER_GID}" "$container_name" /bin/sh -c "
+        set -e
+        if [ -f /mygentoorepo/pre-build.${target} ]; then
+            /mygentoorepo/pre-build.${target}
+        fi
+    "
 
-    build_container="gentoobuildenv-${target}"
-    user_uid="$(id -u)"
-    user_gid="$(getent group podman | cut -d: -f3)"
-    host_dir="$HOME/mygentoorepo"
+    echo "==> Running emerge ${EMERGE_ARGS[*]} for target ${target}..."
+    podman exec -u "0:${USER_GID}" -i "${TTY_OPTS[@]}" "$container_name" \
+        emerge "${EMERGE_ARGS[@]}"
+done
 
-    # Does the container exist?
-    if ! podman container exists "$build_container" >/dev/null 2>&1; then
-        # No, create it
-        podman create -it --userns=keep-id:uid=$user_uid,gid=$user_gid \
-            --name="$build_container" \
-            -v "./repository/${target}/etc-portage:/etc/portage:Z" \
-            -v "./repository/${target}/var-lib-portage:/var/lib/portage:Z" \
-            -v "./repository/${target}/binpkgs:/var/cache/binpkgs:Z" \
-            -v "./var/cache/distfiles:/var/cache/distfiles:Z" \
-            -v "./var/db/repos/gentoo:/var/db/repos/gentoo:Z" \
-            -v "./packages.list:/etc/portage/sets/custom:Z,ro" \
-            -v "$host_dir:/mygentoorepo:Z,ro" \
-            "$container_image"
-    fi
-
-    # ---
-
-    # Start container
-    podman start -- "$build_container"
-
-    # ---
-
-    # Run any pre-build commands
-    podman exec -u 0:$user_gid "$build_container" "/bin/sh" -c "[ ! -f /mygentoorepo/pre-build.common ] && exit 0 || /mygentoorepo/pre-build.common"
-    podman exec -u 0:$user_gid "$build_container" "/bin/sh" -c "[ ! -f /mygentoorepo/pre-build.${target} ] && exit 0 || /mygentoorepo/pre-build.${target}"
-
-    # ---
-
-    # Build packages in packages.list
-    podman exec -u 0:$user_gid -it "$build_container" emerge --update --deep --newuse @custom
-
-    # ---
-
-done < <(cat -- "targets.list")
+echo "==> Done."
