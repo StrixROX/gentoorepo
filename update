@@ -143,7 +143,7 @@ if [[ "$DO_SYNC" -eq 1 ]]; then
     sync_container="gentoobuildenv-sync"
     echo "==> Syncing Gentoo repository into shared /var/db/repos/gentoo..."
     podman run --rm \
-        --userns="keep-id:uid=${USER_UID},gid=${USER_GID}" \
+        --userns="keep-id:uid=0,gid=${USER_GID}" \
         --name="$sync_container" \
         -v "${REPO_ROOT}/${TARGETS[0]}/etc-portage:/etc/portage:Z" \
         -v "${REPO_ROOT}/${TARGETS[0]}/var-lib-portage:/var/lib/portage:Z" \
