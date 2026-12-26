@@ -1,6 +1,6 @@
-#!/bin/sh
+#!/usr/bin/env bash
 
-set -e pipefail
+set -euo pipefail
 
 # Jump to the directory that owns this script
 cd "${0%/*}" || exit 1
@@ -19,7 +19,7 @@ FFLAGS="\${COMMON_FLAGS}"
 BINPKG_FORMAT="gpkg"
 PKGDIR="/var/cache/binpkgs"
 DISTDIR="/var/cache/distfiles"
-FEATURES="\${FEATURES} buildpkg binpkg-multi-instance"
+FEATURES="\${FEATURES} buildpkg binpkg-multi-instance -ipc-sandbox -network-sandbox -pid-sandbox"
 EOF
 }
 
@@ -28,16 +28,20 @@ mkdir -p repository
 mkdir -p var/cache/distfiles var/db/repos/gentoo
 
 while IFS=$'\n' read -r target || [ -n "$target" ]; do
+    [ -z "$target" ] || [[ "$target" == \#* ]] && continue
+
     mkdir -p -- "repository/${target}/"{binpkgs,etc-portage,var-lib-portage}
-    mkdir -p -- "repository/${target}/etc-portage/"{package.use,package.accept_keywords}
+    mkdir -p -- "repository/${target}/etc-portage/"{package.use,package.accept_keywords,sets}
 
     if [ ! -f "repository/${target}/etc-portage/make.conf" ]; then
         gen_make_conf "$target" > "repository/${target}/etc-portage/make.conf"
     fi
-    
+
     if [ ! -f "repository/${target}/etc-portage/package.mask" ]; then
         touch -- "repository/${target}/etc-portage/package.mask"
     fi
+
+    ln -sfn "/var/db/repos/gentoo/profiles/default/linux/amd64/23.0/desktop" "repository/${target}/etc-portage/make.profile"
 done < <(cat -- "targets.list")
 
 # ---
@@ -45,6 +49,8 @@ done < <(cat -- "targets.list")
 # Setup build containers
 container_image="docker.io/gentoo/stage3:latest"
 while IFS=$'\n' read -r target || [ -n "$target" ]; do
+    [ -z "$target" ] || [[ "$target" == \#* ]] && continue
+
     build_container="gentoobuildenv-${target}"
     user_uid="$(id -u)"
     user_gid="$(getent group podman | cut -d: -f3)"
@@ -55,14 +61,14 @@ while IFS=$'\n' read -r target || [ -n "$target" ]; do
         # No, create it
         podman create -it --userns=keep-id:uid=$user_uid,gid=$user_gid \
             --name="$build_container" \
-	    -v "./repository/${target}/etc-portage:/etc/portage:Z" \
-	    -v "./repository/${target}/var-lib-portage:/var/lib/portage:Z" \
-	    -v "./repository/${target}/binpkgs:/var/cache/binpkgs:Z" \
-	    -v "./var/cache/distfiles:/var/cache/distfiles:Z" \
-	    -v "./var/db/repos/gentoo:/var/db/repos/gentoo:Z" \
-	    -v "./packages.list:/etc/portage/sets/custom:Z,ro" \
-	    -v "$host_dir:/mygentoorepo:Z,ro" \
-	    "$container_image"
+            -v "./repository/${target}/etc-portage:/etc/portage:Z" \
+            -v "./repository/${target}/var-lib-portage:/var/lib/portage:Z" \
+            -v "./repository/${target}/binpkgs:/var/cache/binpkgs:Z" \
+            -v "./var/cache/distfiles:/var/cache/distfiles:Z" \
+            -v "./var/db/repos/gentoo:/var/db/repos/gentoo:Z" \
+            -v "./packages.list:/etc/portage/sets/custom:Z,ro" \
+            -v "$host_dir:/mygentoorepo:Z,ro" \
+            "$container_image"
     fi
 
     # ---
@@ -73,13 +79,13 @@ while IFS=$'\n' read -r target || [ -n "$target" ]; do
     # ---
 
     # Run any pre-build commands
-    podman exec -u 0:$user_gid "$build_container" "/bin/sh" -c "[ -f /mygentoorepo/pre-build.common ] && /mygentoorepo/pre-build.common"
-    # podman exec -u 0:$user_gid "$build_container" "/bin/sh" -c "[ -f /mygentoorepo/pre-build.${target} ] && /mygentoorepo/pre-build.${target}"
+    podman exec -u 0:$user_gid "$build_container" "/bin/sh" -c "[ ! -f /mygentoorepo/pre-build.common ] && exit 0 || /mygentoorepo/pre-build.common"
+    podman exec -u 0:$user_gid "$build_container" "/bin/sh" -c "[ ! -f /mygentoorepo/pre-build.${target} ] && exit 0 || /mygentoorepo/pre-build.${target}"
 
     # ---
 
     # Build packages in packages.list
-    podman exec -u 0:$user_gid -it "$build_container" emerge --ask --update --deep --newuse @custom
+    podman exec -u 0:$user_gid -it "$build_container" emerge --update --deep --newuse @custom
 
     # ---
 
