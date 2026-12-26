@@ -7,6 +7,7 @@ cd "$SCRIPT_DIR"
 
 # --- Defaults & CLI Flags ---
 CONTAINER_IMAGE="${CONTAINER_IMAGE:-docker.io/gentoo/stage3:latest}"
+HOST_MARCH="${HOST_MARCH:-native}"
 PROFILE_REL="${PROFILE_REL:-default/linux/amd64/23.0/desktop}"
 REPO_ROOT="${REPO_ROOT:-${SCRIPT_DIR}/repository}"
 HOST_WORK_DIR="${HOST_WORK_DIR:-${SCRIPT_DIR}}"
@@ -21,8 +22,8 @@ usage() {
 Usage: $(basename "$0") [options]
 
 Options:
-  --sync              Run 'emerge --sync' before building packages
-  --pretend           Run 'emerge --pretend' instead of building/merging
+  --sync              Run 'emerge --sync' into shared repo before building
+  --pretend           Run 'emerge --pretend' instead of building binpkgs
   --target <march>    Build only a single target from targets.list
   -h, --help          Show this help message
 EOF
@@ -76,7 +77,21 @@ if [[ -t 0 && -t 1 ]]; then
     TTY_OPTS=(-t)
 fi
 
-gen_make_conf() {
+gen_host_make_conf() {
+    local march="$1"
+    cat <<EOF
+COMMON_FLAGS="-O2 -pipe -march=${march} -mtune=${march}"
+CFLAGS="\${COMMON_FLAGS}"
+CXXFLAGS="\${COMMON_FLAGS}"
+FCFLAGS="\${COMMON_FLAGS}"
+FFLAGS="\${COMMON_FLAGS}"
+
+DISTDIR="/var/cache/distfiles"
+FEATURES="\${FEATURES} -ipc-sandbox -network-sandbox -pid-sandbox -test"
+EOF
+}
+
+gen_target_make_conf() {
     local march="$1"
     cat <<EOF
 COMMON_FLAGS="-O2 -pipe -march=${march} -mtune=${march}"
@@ -88,20 +103,25 @@ FFLAGS="\${COMMON_FLAGS}"
 BINPKG_FORMAT="gpkg"
 PKGDIR="/var/cache/binpkgs"
 DISTDIR="/var/cache/distfiles"
-FEATURES="\${FEATURES} buildpkg binpkg-multi-instance -ipc-sandbox -network-sandbox -pid-sandbox"
+FEATURES="\${FEATURES} buildpkg binpkg-multi-instance -ipc-sandbox -network-sandbox -pid-sandbox -test"
 EOF
 }
 
 # --- Bootstrap Shared Host Directories ---
 mkdir -p \
     "$REPO_ROOT" \
+    "${SCRIPT_DIR}/host-etc-portage" \
     "${SCRIPT_DIR}/var/cache/distfiles" \
     "${SCRIPT_DIR}/var/db/repos/gentoo"
+
+if [[ ! -f "${SCRIPT_DIR}/host-etc-portage/make.conf" ]]; then
+    gen_host_make_conf "$HOST_MARCH" > "${SCRIPT_DIR}/host-etc-portage/make.conf"
+fi
+ln -sfn "/var/db/repos/gentoo/profiles/${PROFILE_REL}" "${SCRIPT_DIR}/host-etc-portage/make.profile"
 
 # Read non-empty, non-comment lines from targets.list
 TARGETS=()
 while IFS= read -r line || [[ -n "$line" ]]; do
-    # Strip inline/leading whitespace and comments
     line="${line%%#*}"
     line="$(echo "$line" | xargs)"
     [[ -z "$line" ]] && continue
@@ -121,20 +141,26 @@ for target in "${TARGETS[@]}"; do
     etc_dir="${target_dir}/etc-portage"
     var_lib_dir="${target_dir}/var-lib-portage"
     binpkgs_dir="${target_dir}/binpkgs"
+    rootfs_dir="${target_dir}/rootfs"
 
     mkdir -p \
         "$binpkgs_dir" \
         "$var_lib_dir" \
+        "$rootfs_dir" \
         "${etc_dir}/package.use" \
         "${etc_dir}/package.accept_keywords" \
         "${etc_dir}/package.mask" \
         "${etc_dir}/sets"
 
     if [[ ! -f "${etc_dir}/make.conf" ]]; then
-        gen_make_conf "$target" > "${etc_dir}/make.conf"
+        gen_target_make_conf "$target" > "${etc_dir}/make.conf"
     fi
 
-    # Point make.profile to the repository profile path inside the container
+    if [[ ! -f "${etc_dir}/package.mask" ]]; then
+        touch -- "${etc_dir}/package.mask"
+    fi
+
+    # Point target profile symlink into the repository profile tree
     ln -sfn "/var/db/repos/gentoo/profiles/${PROFILE_REL}" "${etc_dir}/make.profile"
 done
 
@@ -145,18 +171,17 @@ if [[ "$DO_SYNC" -eq 1 ]]; then
     podman run --rm \
         --userns="keep-id:uid=0,gid=${USER_GID}" \
         --name="$sync_container" \
-        -v "${REPO_ROOT}/${TARGETS[0]}/etc-portage:/etc/portage:Z" \
-        -v "${REPO_ROOT}/${TARGETS[0]}/var-lib-portage:/var/lib/portage:Z" \
+        -v "${SCRIPT_DIR}/host-etc-portage:/etc/portage:Z" \
         -v "${SCRIPT_DIR}/var/cache/distfiles:/var/cache/distfiles:Z" \
         -v "${SCRIPT_DIR}/var/db/repos/gentoo:/var/db/repos/gentoo:Z" \
         "$CONTAINER_IMAGE" \
         emerge --sync --quiet
 fi
 
-# --- Build Per Target ---
-EMERGE_ARGS=(--update --deep --newuse @custom)
+# --- Build Target Binpkgs Per Target ---
+EMERGE_BASE_ARGS=(--buildpkg --root-deps --update --deep --newuse @custom)
 if [[ "$DO_PRETEND" -eq 1 ]]; then
-    EMERGE_ARGS=(--pretend "${EMERGE_ARGS[@]}")
+    EMERGE_BASE_ARGS=(--pretend "${EMERGE_BASE_ARGS[@]}")
 fi
 
 for target in "${TARGETS[@]}"; do
@@ -164,7 +189,11 @@ for target in "${TARGETS[@]}"; do
     etc_dir="${target_dir}/etc-portage"
     var_lib_dir="${target_dir}/var-lib-portage"
     binpkgs_dir="${target_dir}/binpkgs"
+    rootfs_dir="${target_dir}/rootfs"
     container_name="gentoobuildenv-${target}"
+
+    target_cfg_mnt="/etc/portage-target/${target}"
+    target_root_mnt="/mnt/target-root/${target}"
 
     echo "==> Preparing container for target: ${target}"
 
@@ -172,12 +201,13 @@ for target in "${TARGETS[@]}"; do
         podman create -i "${TTY_OPTS[@]}" \
             --userns="keep-id:uid=${USER_UID},gid=${USER_GID}" \
             --name="$container_name" \
-            -v "${etc_dir}:/etc/portage:Z" \
-            -v "${var_lib_dir}:/var/lib/portage:Z" \
+            -v "${SCRIPT_DIR}/host-etc-portage:/etc/portage:Z" \
+            -v "${etc_dir}:${target_cfg_mnt}:Z" \
+            -v "${rootfs_dir}:${target_root_mnt}:Z" \
             -v "${binpkgs_dir}:/var/cache/binpkgs:Z" \
             -v "${SCRIPT_DIR}/var/cache/distfiles:/var/cache/distfiles:Z" \
             -v "${SCRIPT_DIR}/var/db/repos/gentoo:/var/db/repos/gentoo:Z" \
-            -v "${PACKAGES_FILE}:/etc/portage/sets/custom:Z,ro" \
+            -v "${PACKAGES_FILE}:${target_cfg_mnt}/sets/custom:Z,ro" \
             -v "${HOST_WORK_DIR}:/mygentoorepo:Z,ro" \
             "$CONTAINER_IMAGE"
     fi
@@ -199,9 +229,13 @@ for target in "${TARGETS[@]}"; do
         fi
     "
 
-    echo "==> Running emerge ${EMERGE_ARGS[*]} for target ${target}..."
+    echo "==> Building binpkgs for target ${target} (PORTAGE_CONFIGROOT=${target_cfg_mnt}, ROOT=${target_root_mnt})..."
     podman exec -u "0:${USER_GID}" -i "${TTY_OPTS[@]}" "$container_name" \
-        emerge "${EMERGE_ARGS[@]}"
+        env \
+            PORTAGE_CONFIGROOT="${target_cfg_mnt}" \
+            ROOT="${target_root_mnt}" \
+            PKGDIR="/var/cache/binpkgs" \
+        emerge "${EMERGE_BASE_ARGS[@]}"
 done
 
 echo "==> Done."
