@@ -7,6 +7,7 @@ cd "$SCRIPT_DIR"
 
 # --- Defaults & CLI Flags ---
 CONTAINER_IMAGE="${CONTAINER_IMAGE:-docker.io/gentoo/stage3:latest}"
+CONTAINER_NAME="${CONTAINER_NAME:-gentoobuildenv}"
 HOST_MARCH="${HOST_MARCH:-native}"
 PROFILE_REL="${PROFILE_REL:-default/linux/amd64/23.0/desktop}"
 REPO_ROOT="${REPO_ROOT:-${SCRIPT_DIR}/repository}"
@@ -164,77 +165,78 @@ for target in "${TARGETS[@]}"; do
     ln -sfn "/var/db/repos/gentoo/profiles/${PROFILE_REL}" "${etc_dir}/make.profile"
 done
 
+# --- Create Single Shared Build Container ---
+if ! podman container exists "$CONTAINER_NAME" >/dev/null 2>&1; then
+    echo "==> Creating single build container: ${CONTAINER_NAME}"
+    create_mounts=(
+        -v "${SCRIPT_DIR}/host-etc-portage:/etc/portage:Z"
+        -v "${SCRIPT_DIR}/var/cache/distfiles:/var/cache/distfiles:Z"
+        -v "${SCRIPT_DIR}/var/db/repos/gentoo:/var/db/repos/gentoo:Z"
+        -v "${HOST_WORK_DIR}:/mygentoorepo:Z,ro"
+    )
+
+    for target in "${TARGETS[@]}"; do
+        target_dir="${REPO_ROOT}/${target}"
+        etc_dir="${target_dir}/etc-portage"
+        binpkgs_dir="${target_dir}/binpkgs"
+        rootfs_dir="${target_dir}/rootfs"
+
+        create_mounts+=(
+            -v "${etc_dir}:/etc/portage-target/${target}/etc/portage:Z"
+            -v "${rootfs_dir}:/mnt/target-root/${target}:Z"
+            -v "${binpkgs_dir}:/var/cache/binpkgs/${target}:Z"
+            -v "${PACKAGES_FILE}:/etc/portage-target/${target}/etc/portage/sets/custom:Z,ro"
+        )
+    done
+
+    podman create -i "${TTY_OPTS[@]}" \
+        --userns="keep-id:uid=${USER_UID},gid=${USER_GID}" \
+        --name="$CONTAINER_NAME" \
+        "${create_mounts[@]}" \
+        "$CONTAINER_IMAGE"
+fi
+
+podman start -- "$CONTAINER_NAME" >/dev/null
+
 # --- Optional On-Demand Sync (Once Across Shared Repo) ---
 if [[ "$DO_SYNC" -eq 1 ]]; then
-    sync_container="gentoobuildenv-sync"
     echo "==> Syncing Gentoo repository into shared /var/db/repos/gentoo..."
-    podman run --rm \
-        --userns="keep-id:uid=0,gid=${USER_GID}" \
-        --name="$sync_container" \
-        -v "${SCRIPT_DIR}/host-etc-portage:/etc/portage:Z" \
-        -v "${SCRIPT_DIR}/var/cache/distfiles:/var/cache/distfiles:Z" \
-        -v "${SCRIPT_DIR}/var/db/repos/gentoo:/var/db/repos/gentoo:Z" \
-        "$CONTAINER_IMAGE" \
+    podman exec -u "0:${USER_GID}" -i "${TTY_OPTS[@]}" "$CONTAINER_NAME" \
         emerge --sync --quiet
 fi
 
-# --- Build Target Binpkgs Per Target ---
+# --- Build Binpkgs Per Target Inside Single Container ---
 EMERGE_BASE_ARGS=(--buildpkg --root-deps --update --deep --newuse @custom)
 if [[ "$DO_PRETEND" -eq 1 ]]; then
     EMERGE_BASE_ARGS=(--pretend "${EMERGE_BASE_ARGS[@]}")
 fi
 
 for target in "${TARGETS[@]}"; do
-    target_dir="${REPO_ROOT}/${target}"
-    etc_dir="${target_dir}/etc-portage"
-    var_lib_dir="${target_dir}/var-lib-portage"
-    binpkgs_dir="${target_dir}/binpkgs"
-    rootfs_dir="${target_dir}/rootfs"
-    container_name="gentoobuildenv-${target}"
-
-    target_cfg_mnt="/etc/portage-target/${target}"
+    target_cfg_root="/etc/portage-target/${target}"
     target_root_mnt="/mnt/target-root/${target}"
+    target_pkgdir="/var/cache/binpkgs/${target}"
 
-    echo "==> Preparing container for target: ${target}"
+    echo "==> Running hooks & building binpkgs for target: ${target}"
 
-    if ! podman container exists "$container_name" >/dev/null 2>&1; then
-        podman create -i "${TTY_OPTS[@]}" \
-            --userns="keep-id:uid=${USER_UID},gid=${USER_GID}" \
-            --name="$container_name" \
-            -v "${SCRIPT_DIR}/host-etc-portage:/etc/portage:Z" \
-            -v "${etc_dir}:${target_cfg_mnt}:Z" \
-            -v "${rootfs_dir}:${target_root_mnt}:Z" \
-            -v "${binpkgs_dir}:/var/cache/binpkgs:Z" \
-            -v "${SCRIPT_DIR}/var/cache/distfiles:/var/cache/distfiles:Z" \
-            -v "${SCRIPT_DIR}/var/db/repos/gentoo:/var/db/repos/gentoo:Z" \
-            -v "${PACKAGES_FILE}:${target_cfg_mnt}/sets/custom:Z,ro" \
-            -v "${HOST_WORK_DIR}:/mygentoorepo:Z,ro" \
-            "$CONTAINER_IMAGE"
-    fi
-
-    podman start -- "$container_name" >/dev/null
-
-    # Run optional pre-build hooks inside container if present
-    podman exec -u "0:${USER_GID}" "$container_name" /bin/sh -c '
+    podman exec -u "0:${USER_GID}" "$CONTAINER_NAME" /bin/sh -c '
         set -e
         if [ -f /mygentoorepo/pre-build.common ]; then
             /mygentoorepo/pre-build.common
         fi
     '
 
-    podman exec -u "0:${USER_GID}" "$container_name" /bin/sh -c "
+    podman exec -u "0:${USER_GID}" "$CONTAINER_NAME" /bin/sh -c "
         set -e
         if [ -f /mygentoorepo/pre-build.${target} ]; then
             /mygentoorepo/pre-build.${target}
         fi
     "
 
-    echo "==> Building binpkgs for target ${target} (PORTAGE_CONFIGROOT=${target_cfg_mnt}, ROOT=${target_root_mnt})..."
-    podman exec -u "0:${USER_GID}" -i "${TTY_OPTS[@]}" "$container_name" \
+    podman exec -u "0:${USER_GID}" -i "${TTY_OPTS[@]}" "$CONTAINER_NAME" \
         env \
-            PORTAGE_CONFIGROOT="${target_cfg_mnt}" \
+            PORTAGE_CONFIGROOT="${target_cfg_root}" \
             ROOT="${target_root_mnt}" \
-            PKGDIR="/var/cache/binpkgs" \
+            PKGDIR="${target_pkgdir}" \
         emerge "${EMERGE_BASE_ARGS[@]}"
 done
 
