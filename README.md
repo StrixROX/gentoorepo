@@ -34,6 +34,35 @@ Builds architecture-specific Gentoo binary packages (`.gpkg.tar`) inside a singl
 ./update --target tigerlake
 ```
 
+## Using on a Target System
+
+Once `.gpkg.tar` binary packages are generated in `repository/<target>/binpkgs` (and served over HTTP/HTTPS or mounted locally on the target machine):
+
+1. **Match `make.conf` and profile on the target system:** Ensure the target machine uses a compatible Gentoo profile and matching `CFLAGS`/`CXXFLAGS` (`-march=<target> -mtune=<target>`) so Portage treats matching binary packages as valid.
+2. **Configure a `binhost` repository in `/etc/portage/binrepos.conf`:**
+
+```ini
+[gentoobuildenv-tigerlake]
+priority = 9999
+sync-uri = http://<binhost-host>/tigerlake
+```
+
+3. **Enable binpkg usage (`getbinpkg`):** Add `getbinpkg` (and `binpkg-request-signature` if signing packages) to `FEATURES` in `/etc/portage/make.conf`:
+
+```bash
+FEATURES="${FEATURES} getbinpkg"
+```
+
+4. **Install or update from binary packages:**
+
+```bash
+# Prefer binary packages and fall back to source if unavailable
+emerge --getbinpkg --ask @world
+
+# Or strictly use binary packages without falling back to source builds
+emerge --getbinpkgonly --ask <package-atom>
+```
+
 ## Required & Optional Files
 
 - `targets.list` — Required. One target microarchitecture per line (e.g., `tigerlake`), `#` comments supported.
