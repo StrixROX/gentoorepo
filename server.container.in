@@ -1,0 +1,19 @@
+[Unit]
+Description=Nginx server for serving mygentoorepo
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=docker.io/library/nginx:alpine
+ContainerName=gentoorepo
+AutoUpdate=registry
+PublishPort=@HOST_PORT@:80
+Volume=@HOME@/mygentoorepo/repository/tigerlake/binpkgs:/usr/share/nginx/html/tigerlake:Z,ro
+Volume=@HOME@/mygentoorepo/server.nginx.conf:/etc/nginx/conf.d/default.conf:ro,Z
+DNS=none
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,4 @@
+#!/bin/sh
+
+# Commands to execute before build step
+#emerge --sync

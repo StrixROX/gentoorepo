@@ -1,0 +1,5 @@
+*.container
+var/cache/distfiles/*
+var/db/repos/gentoo/*
+repository/**/binpkgs/*
+repository/**/var-lib-portage/*
